@@ -11,14 +11,24 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from fractions import Fraction
+from typing import Literal
 
 from flab2bp.sfy.geometry import Vector, box_bounds, port_forward, world_port
 from flab2bp.sfy.labmap import LabMap, machine_class
-from flab2bp.sfy.layout.corridors import Route, attachment_box_cm, lay_path
+from flab2bp.sfy.layout.corridors import (
+    ARC,
+    Route,
+    Turn,
+    attachment_box_cm,
+    lay_path,
+    turn_radius_cm,
+)
 from flab2bp.sfy.layout.manifold import (
     MERGER_CLASS,
     SPLITTER_CLASS,
+    UnconfiguredRow,
     grid_ceil,
     hard_footprint_cm,
     machine_pitch_cm,
@@ -36,6 +46,8 @@ from flab2bp.sfy.layout.model import (
     belt_ends,
     lift_geometry,
 )
+from flab2bp.sfy.layout.power import POLE_CLASS, PerMachinePower, PowerRow
+from flab2bp.sfy.layout.power import place as place_power
 from flab2bp.sfy.layout.validate import (
     BELT_CLEARANCE_HALF_HEIGHT_CM,
     BELT_CLEARANCE_HALF_WIDTH_CM,
@@ -155,9 +167,33 @@ class _Construction:
             or sum(-direction[i] * normal[i] for i in range(3)) < 0.999
         ):
             raise SectionError(f"{item!r} section branch is not aligned to its actual connectors")
-        tier = self.tier(item, rate)
         route = Route(start, direction)
         route.go(length)
+        self._lay_belt(route, source, target, item, rate)
+
+    def collector_belt(
+        self, source: Connection, target: Connection, item: str, rate: Fraction
+    ) -> None:
+        """Turn from a row's +X output into the central collector's side port."""
+        self.check_deadline()
+        start, heading = self.at(source)
+        finish, normal = self.at(target)
+        radius = turn_radius_cm(self.registry)
+        dx, dy = finish[0] - start[0], finish[1] - start[1]
+        if min(dx, abs(dy)) < radius:
+            raise SectionError("the output collector has insufficient room for a belt bend")
+        route = Route(start, heading)
+        route.go(dx - radius)
+        route.turn(dy > 0, Turn(ARC, radius, radius))
+        route.go(abs(dy) - radius)
+        if math.dist(route.point, finish) > 0.01 or route.heading[1] * normal[1] > -0.999:
+            raise SectionError("the output belt does not meet its collector port")
+        self._lay_belt(route, source, target, item, rate)
+
+    def _lay_belt(
+        self, route: Route, source: Connection, target: Connection, item: str, rate: Fraction
+    ) -> None:
+        tier = self.tier(item, rate)
         laid = lay_path(
             route,
             registry=self.registry,
@@ -250,20 +286,32 @@ def _snap_lift_clear(machine: Buildable, port: Port, top_z: float, width: float)
 
 
 def _machine_ports(
-    group: SfyMachineGroup, machine: Buildable
+    group: SfyMachineGroup | UnconfiguredRow, machine: Buildable
 ) -> tuple[tuple[Port, ...], tuple[Port, ...]]:
     if any(port.kind == "pipe" for port in machine.ports):
         raise SectionError(
-            f"{group.recipe_id}: sections currently support solid transport only",
+            f"{group.machine_class}: sections currently support solid transport only",
             cause="unsupported",
         )
     inputs, outputs = _ports(machine, "input"), _ports(machine, "output")
-    if not group.inputs_per_machine or not group.outputs_per_machine:
+    if isinstance(group, UnconfiguredRow):
+        if (
+            machine.native_class != "FGBuildableManufacturer"
+            or len(inputs) != 1
+            or len(outputs) != 1
+        ):
+            raise SectionError(
+                "an unconfigured section requires one belt input and one belt output",
+                cause="unsupported",
+            )
+    elif not group.inputs_per_machine or not group.outputs_per_machine:
         raise SectionError(
             f"{group.recipe_id}: production sections require inputs and outputs",
             cause="unsupported",
         )
-    if len(group.inputs_per_machine) > len(inputs) or len(group.outputs_per_machine) > len(outputs):
+    elif len(group.inputs_per_machine) > len(inputs) or len(group.outputs_per_machine) > len(
+        outputs
+    ):
         raise SectionError(
             f"{group.recipe_id}: {len(group.inputs_per_machine)} ingredients and "
             f"{len(group.outputs_per_machine)} products exceed {machine.class_name}'s "
@@ -287,8 +335,8 @@ def _machine_ports(
     return inputs, outputs
 
 
-def build_section(
-    group: SfyMachineGroup,
+def build_section[Group: SfyMachineGroup | UnconfiguredRow](
+    group: Group,
     designer: Designer,
     registry: Registry,
     lab_map: LabMap,
@@ -297,16 +345,47 @@ def build_section(
     ids: Iterator[int],
     deadline: float,
     machine_gap_cm: float | None = None,
-) -> ProductionSection:
-    """Construct a complete section in a centred local XY frame, on one floor."""
+    belt_gap_cm: float = 0.0,
+    row_count: Literal[1, 2] | None = None,
+    collector_turn: Literal["splitter", "belt"] = "splitter",
+    power_policy: PerMachinePower | None = None,
+    pole_class: str = POLE_CLASS,
+) -> ProductionSection[Group]:
+    """Build a centred section with shared inputs and one outlet per product.
+
+    Pin row_count to prevent fallback to a single row in a small designer.
+    belt_gap_cm is the minimum clear distance from the machine footprint to
+    each splitter and merger body. UnconfiguredRow leaves recipes unassigned.
+    Choose "belt" to bend the two output belts directly into the collector.
+    A power policy places poles relative to each machine after centring.
+    """
+    if row_count is not None and (type(row_count) is not int or row_count not in (1, 2)):
+        raise SectionError("row_count must be 1 or 2")
+    if row_count == 2 and group.count < 2:
+        raise SectionError("two rows require at least two machines")
+    if collector_turn not in ("splitter", "belt"):
+        raise SectionError("collector_turn must be 'splitter' or 'belt'")
+    if not math.isfinite(belt_gap_cm) or belt_gap_cm < 0:
+        raise SectionError("belt_gap_cm must be finite and nonnegative")
     build = _Construction(registry, lab_map, belt_tiers, ids, deadline)
     build.check_deadline()
     machine = registry.buildables.get(group.machine_class)
     if machine is None:
         raise SectionError(f"unknown production machine {group.machine_class}", cause="unsupported")
     in_ports, out_ports = _machine_ports(group, machine)
-    ingredients, products = sorted(group.inputs_per_machine), sorted(group.outputs_per_machine)
-    for item, total_rate in (*group.row_inputs.items(), *group.row_outputs.items()):
+    if isinstance(group, UnconfiguredRow):
+        label = group.machine_class
+        recipe_class, clock, last_clock, somersloops = "", Fraction(1), Fraction(1), 0
+        # A blank row carries no item until the player chooses a recipe.
+        per_input = per_output = total_inputs = total_outputs = {"": Fraction(0)}
+    else:
+        label = group.recipe_id
+        recipe_class, clock, last_clock = group.recipe_class, group.clock, group.last_clock
+        somersloops = group.somersloops
+        per_input, per_output = group.inputs_per_machine, group.outputs_per_machine
+        total_inputs, total_outputs = group.row_inputs, group.row_outputs
+    ingredients, products = sorted(per_input), sorted(per_output)
+    for item, total_rate in (*total_inputs.items(), *total_outputs.items()):
         build.tier(item, total_rate)
     limits = registry.limits
     grid, lift_min, lift_width, step = (
@@ -339,6 +418,11 @@ def build_section(
         )
     )
     body_half = attachment_box_cm(registry)
+
+    def body_depth(part: Buildable) -> float:
+        node = AttachmentObj(0, part.class_name, Pose(0, 0, 0, 0))
+        return max(abs(b.centre[1]) + b.reach[1] for b in attachment_boxes(node, registry))
+
     def direct_inputs(layer: float) -> list[bool]:
         return [
             index == 0
@@ -361,6 +445,7 @@ def build_section(
     # foundation cell. Every number otherwise follows actual connector geometry.
     aisle = max(
         -foot_y0 + max(BELT_CLEARANCE_HALF_WIDTH_CM, body_half) + 1,
+        -foot_y0 + body_depth(splitter) + belt_gap_cm,
         max(-port.translation[1] + side_reach + build.lead for port in in_ports),
     )
     if not all(snapped):
@@ -380,6 +465,7 @@ def build_section(
     for port in out_ports:
         distance = max(
             foot_y1 + max(BELT_CLEARANCE_HALF_WIDTH_CM, body_half) + 1,
+            foot_y1 + body_depth(merger) + belt_gap_cm,
             port.translation[1] + output_reach + build.lead,
         )
         if raised_outputs:
@@ -392,7 +478,8 @@ def build_section(
     opposing_depth = 2 * (aisle + max(out_distances) + body_half)
     # A shallow designer can still hold one longer row. Splitting an oversized
     # opposing pair into isolated machines needlessly repeats its interfaces.
-    upper_count = group.count if opposing_depth > 2 * designer.half_cm else (group.count + 1) // 2
+    single = row_count == 1 or (row_count is None and opposing_depth > 2 * designer.half_cm)
+    upper_count = group.count if single else (group.count + 1) // 2
     row_counts = (upper_count, group.count - upper_count)
     rows: list[list[MachineObj]] = [[], []]
     for row, size in enumerate(row_counts):
@@ -402,21 +489,21 @@ def build_section(
                 next(ids),
                 group.machine_class,
                 Pose(column * pitch, aisle if row == 0 else -aisle, stand, row * 180),
-                group.recipe_class,
-                group.clock if index < group.count - 1 else group.last_clock,
-                group.somersloops,
+                recipe_class,
+                clock if index < group.count - 1 else last_clock,
+                somersloops,
             )
             rows[row].append(actor)
             build.machines.append(actor)
 
     def rate(actor: MachineObj, per_machine: Fraction) -> Fraction:
-        return per_machine * actor.clock / group.clock
+        return per_machine * actor.clock / clock
 
     inputs: list[SectionPort] = []
     for ingredient, item in enumerate(ingredients):
         spine_z = stand + input_z + ingredient * layer
         previous: AttachmentObj | None = None
-        remaining = group.row_inputs[item]
+        remaining = total_inputs[item]
         for column in range(upper_count):
             upper_port = in_ports[ingredient]
             x = column * pitch + upper_port.translation[0]
@@ -431,7 +518,7 @@ def build_section(
                 actor = rows[row][column]
                 port = in_ports[ingredient] if row == 0 else in_ports[-1 - ingredient]
                 destination = (actor, port.name)
-                amount = rate(actor, group.inputs_per_machine[item])
+                amount = rate(actor, per_input[item])
                 if ingredient == 0:
                     build.belt((node, split_sides[row].name), destination, item, amount)
                 else:
@@ -442,7 +529,13 @@ def build_section(
                         else side * (aisle + foot_y0 - lift_width - 1)
                     )
                     entry, exit_ = build.lift(
-                        position[0], lift_y, spine_z, position[2], -side * 90, item, amount,
+                        position[0],
+                        lift_y,
+                        spine_z,
+                        position[2],
+                        -side * 90,
+                        item,
+                        amount,
                         snapped=snapped[ingredient],
                     )
                     build.belt((node, split_sides[row].name), entry, item, amount)
@@ -472,7 +565,7 @@ def build_section(
                 node = build.attachment(
                     MERGER_CLASS, position[0], side * (aisle + out_distance), chain_z
                 )
-                amount = rate(actor, group.outputs_per_machine[item])
+                amount = rate(actor, per_output[item])
                 if raised_outputs:
                     lift_y = side * (aisle + foot_y1 + lift_width + 1)
                     entry, exit_ = build.lift(
@@ -508,30 +601,45 @@ def build_section(
                 )
             )
         )
+        if collector_turn == "belt":
+            # Let the entire swept width clear the merger before turning.
+            collector_x = max(
+                collector_x,
+                math.ceil(
+                    max(n.pose.x for n, _, _ in last_nodes)
+                    + body_half
+                    + BELT_CLEARANCE_HALF_WIDTH_CM
+                    + turn_radius_cm(registry)
+                    + 1
+                ),
+            )
         collector = build.attachment(MERGER_CLASS, collector_x, 0, chain_z)
         for last, amount, side in last_nodes:
+            collector_port = _attachment_port(merger, "input", (0, side, 0))
+            if collector_turn == "belt":
+                build.collector_belt(
+                    (last, mout.name), (collector, collector_port.name), item, amount
+                )
+                continue
             corner = build.attachment(SPLITTER_CLASS, collector_x, last.pose.y, chain_z)
             side_port = _attachment_port(splitter, "output", (0, -side, 0))
-            collector_port = _attachment_port(merger, "input", (0, side, 0))
             build.belt((last, mout.name), (corner, sin.name), item, amount)
             build.belt((corner, side_port.name), (collector, collector_port.name), item, amount)
-        outputs.append(
-            SectionPort(item, group.row_outputs[item], collector.id, mout.name, "output")
-        )
+        outputs.append(SectionPort(item, total_outputs[item], collector.id, mout.name, "output"))
 
     placement = build.placement(designer)
     low, high = placement_bounds(placement, registry)
     width, depth = high[0] - low[0], high[1] - low[1]
     if width > 2 * designer.half_cm or depth > 2 * designer.half_cm:
         raise SectionError(
-            f"{group.recipe_id}: connected {row_counts[0]}+{row_counts[1]} section needs "
+            f"{label}: connected {row_counts[0]}+{row_counts[1]} section needs "
             f"{width:.0f} x {depth:.0f} cm; "
             f"{designer.mark} has {2 * designer.half_cm:.0f} cm per side",
             cause="bounds",
         )
     if high[2] > designer.height_cm:
         raise SectionError(
-            f"{group.recipe_id}: complete section including ingredient lifts "
+            f"{label}: complete section including ingredient lifts "
             f"needs {high[2]:.0f} cm "
             f"height; {designer.mark} has {designer.height_cm:.0f} cm",
             cause="height",
@@ -539,5 +647,27 @@ def build_section(
     offset = (-(low[0] + high[0]) / 2, -(low[1] + high[1]) / 2, 0.0)
     placement = transform_placement(placement, offset)
     bounds = ((-width / 2, -depth / 2, low[2]), (width / 2, depth / 2, high[2]))
+    if power_policy is not None:
+        # Both rows share the feed and the collector. Check every pole against
+        # the entire section, including belts running between the rows.
+        top = PowerRow(
+            placement.machines[:upper_count],
+            placement.attachments,
+            placement.belts,
+            placement.lifts,
+        )
+        power_rows = [top]
+        if rows[1]:
+            power_rows.append(PowerRow(placement.machines[upper_count:]))
+        power = place_power(
+            power_rows,
+            registry,
+            ids=ids,
+            designer=designer,
+            pole_class=pole_class,
+            power_policy=power_policy,
+        )
+        placement = replace(placement, poles=power.poles, wires=power.wires)
+        bounds = placement_bounds(placement, registry)
     build.check_deadline()
     return ProductionSection(group, placement, tuple(inputs), tuple(outputs), bounds)

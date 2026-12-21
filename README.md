@@ -319,7 +319,28 @@ on the left. The example leaves recipes blank and uses the existing floor.
 output. It uses the slowest belt tier supplied. The writer requires a genuine
 blank template so it cannot inherit another machine's recipe or filters.
 
-Both `build_row` and `ManifoldRows().lay_out` accept these options.
+For four machines in a Mk.2 designer, the same example builds a **2×2 section**.
+
+```python
+from examples.constructor_duo import blueprint_pair, constructor_2x2
+
+section = constructor_2x2(belt_gap_cm=90)
+sbp, sbpcfg = blueprint_pair(section)
+```
+
+The section has one right-hand feed. Each of the two central splitters feeds
+an opposing pair. Four mergers collect the machine outputs. Two curved belts
+take the rows to a fifth merger on the left. Connect power to any pole and
+set the same recipe on all four machines. The common Mk.1 feed and outlet
+each carry up to 60 items per minute.
+
+In `build_section`, set `row_count=2` to require opposing rows. If the
+designer is too small this raises a bounds error. Set `row_count=1` to
+keep the machines side by side or omit it for automatic selection.
+`collector_turn="belt"` uses belt bends in place of the default corner
+splitters. The pole position follows each machine's orientation.
+
+`build_row`, `build_section` and `ManifoldRows().lay_out` accept these options.
 
 - `machine_gap_cm=0` lets adjacent hard footprints touch.
 - `belt_gap_cm` is the minimum gap between the machine's hard footprint and

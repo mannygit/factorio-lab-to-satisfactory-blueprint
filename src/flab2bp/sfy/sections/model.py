@@ -9,6 +9,7 @@ from itertools import chain
 from typing import Literal
 
 from flab2bp.sfy.geometry import Vector, box_bounds, port_forward, quat_rotate, world_port
+from flab2bp.sfy.layout.manifold import UnconfiguredRow
 from flab2bp.sfy.layout.model import (
     AttachmentObj,
     BeamObj,
@@ -66,8 +67,10 @@ class SectionPort:
 
 
 @dataclass(frozen=True, slots=True)
-class ProductionSection:
-    group: SfyMachineGroup
+class ProductionSection[Group: SfyMachineGroup | UnconfiguredRow = SfyMachineGroup]:
+    """A connected machine group. Blank sections have unassigned, zero-rate ports."""
+
+    group: Group
     placement: SfyPlacement
     inputs: tuple[SectionPort, ...]
     outputs: tuple[SectionPort, ...]

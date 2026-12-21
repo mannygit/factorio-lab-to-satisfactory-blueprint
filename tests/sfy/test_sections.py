@@ -9,7 +9,12 @@ from math import inf
 import pytest
 
 from flab2bp.sfy.labmap import LabMap, load_lab_map
+from flab2bp.sfy.layout.floor import foundations
+from flab2bp.sfy.layout.manifold import MERGER_CLASS, SPLITTER_CLASS, UnconfiguredRow
 from flab2bp.sfy.layout.model import AttachmentObj, BeltRun
+from flab2bp.sfy.layout.power import PerMachinePower
+from flab2bp.sfy.layout.validate import attachment_boxes, validate
+from flab2bp.sfy.pipeline import template_library
 from flab2bp.sfy.registry import Registry, load_registry
 from flab2bp.sfy.sections.construction import build_section
 from flab2bp.sfy.sections.model import ProductionSection, SectionError, endpoint
@@ -221,3 +226,136 @@ def test_multiple_supported_product_ports_do_not_duplicate_production(resources:
         port.item_id: port.items_per_second for port in section.outputs
     } == requested.row_outputs
     assert len({port.object_id for port in section.outputs}) == 2
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_two_by_two_shared_feed_and_wired_machine_corners(
+    resources: Resources, configured: bool
+) -> None:
+    registry, lab_map, _ = resources
+    frame = designer("mk2", registry)
+    ids = count(1)
+    machine = "Build_ConstructorMk1_C"
+    requested = (
+        group(
+            machine,
+            "Recipe_IronRod_C",
+            4,
+            {"iron-ingot": Fraction(1, 4)},
+            {"iron-rod": Fraction(1, 4)},
+        )
+        if configured
+        else UnconfiguredRow(machine, 4)
+    )
+    section = build_section(
+        requested,
+        frame,
+        registry,
+        lab_map,
+        belt_tiers=[BeltTier(item_id="conveyor-belt-mk1", items_per_second=Fraction(1))],
+        ids=ids,
+        deadline=inf,
+        row_count=2,
+        machine_gap_cm=0,
+        belt_gap_cm=90,
+        collector_turn="belt",
+        power_policy=PerMachinePower("rear-left"),
+        pole_class="Build_PowerPoleMk1_C",
+    )
+    p = section.placement
+    assert len(section.inputs) == len(section.outputs) == 1
+    for port in (*section.inputs, *section.outputs):
+        assert port.items_per_second == (1 if configured else 0)
+        assert bool(port.item_id) == configured
+    assert Counter(a.class_name for a in p.attachments) == {SPLITTER_CLASS: 2, MERGER_CLASS: 5}
+    assert len(p.belts) == 13 and len(p.links) == 26 and not p.lifts
+    assert len(p.machines) == len(p.poles) == 4 and len(p.wires) == 7
+    assert Counter(m.pose.yaw_deg for m in p.machines) == {0: 2, 180: 2}
+    assert p.machines[1].pose.x - p.machines[0].pose.x == pytest.approx(800)
+    # Follow each input back to its splitter and each output to its merger.
+    source = {link.b[0]: link.a[0] for link in p.links}
+    sink = {link.a[0]: link.b[0] for link in p.links}
+    inputs: list[int] = []
+    outputs: list[int] = []
+    pairs = {(w.link.a[0], w.link.b[0]) for w in p.wires}
+    for actor, pole in zip(p.machines, p.poles, strict=True):
+        assert bool(actor.recipe_class) == configured
+        assert (pole.id, actor.id) in pairs
+        side = 1 if actor.pose.yaw_deg == 0 else -1
+        assert (pole.pose.x - actor.pose.x) * side == pytest.approx(350)
+        assert (pole.pose.y - actor.pose.y) * side == pytest.approx(-550)
+        inputs.append(source[source[actor.id]])
+        outputs.append(sink[sink[actor.id]])
+        for obj_id, kind in ((inputs[-1], SPLITTER_CLASS), (outputs[-1], MERGER_CLASS)):
+            node = p.by_id(obj_id)
+            assert isinstance(node, AttachmentObj) and node.class_name == kind
+            assert node.pose.x == actor.pose.x
+            (body,) = attachment_boxes(node, registry)
+            gap = abs(actor.pose.y - body.centre[1]) - body.reach[1] - 500
+            assert 90 <= gap < 94
+    assert sorted(Counter(inputs).values()) == [2, 2]
+    assert len(set(outputs)) == 4
+    collector = section.outputs[0].object_id
+    curves = [b for b in p.belts if sink[b.id] == collector]
+    assert len(curves) == 2
+    assert all(len(b.points) > 2 and source[b.id] in outputs for b in curves)
+    assert (p.poles[0].id, p.poles[3].id) in pairs
+    supported = replace(p, foundations=foundations(frame, registry, ids))
+    report = validate(supported, None, registry, library=template_library())
+    assert not report.errors
+    assert {"power.wires", "roundtrip", "ports.position"} <= set(report.checks_run)
+
+
+def test_two_rows_are_required_when_requested(resources: Resources) -> None:
+    registry, lab_map, _ = resources
+    frame = designer("mk1", registry)
+    requested = UnconfiguredRow("Build_ConstructorMk1_C", 4)
+    tiers = [BeltTier(item_id="conveyor-belt-mk1", items_per_second=Fraction(1))]
+    with pytest.raises(SectionError, match=r"2\+2 section needs") as caught:
+        build_section(
+            requested,
+            frame,
+            registry,
+            lab_map,
+            belt_tiers=tiers,
+            ids=count(1),
+            deadline=inf,
+            machine_gap_cm=0,
+            belt_gap_cm=90,
+            row_count=2,
+        )
+    assert caught.value.cause == "bounds"
+    fallback = build_section(
+        requested,
+        frame,
+        registry,
+        lab_map,
+        belt_tiers=tiers,
+        ids=count(1),
+        deadline=inf,
+        machine_gap_cm=0,
+        belt_gap_cm=90,
+    )
+    assert {m.pose.yaw_deg for m in fallback.placement.machines} == {0}
+    for gap in (-1.0, inf, float("nan")):
+        with pytest.raises(SectionError, match="belt_gap_cm"):
+            build_section(
+                requested,
+                frame,
+                registry,
+                lab_map,
+                belt_tiers=tiers,
+                ids=count(1),
+                deadline=inf,
+                belt_gap_cm=gap,
+            )
+    with pytest.raises(SectionError, match="one belt input"):
+        build_section(
+            UnconfiguredRow("Build_AssemblerMk1_C", 4),
+            frame,
+            registry,
+            lab_map,
+            belt_tiers=tiers,
+            ids=count(1),
+            deadline=inf,
+        )

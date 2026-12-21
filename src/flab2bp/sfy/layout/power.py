@@ -59,6 +59,7 @@ from flab2bp.sfy.layout.manifold import grid_ceil, grid_floor, hard_footprint_cm
 from flab2bp.sfy.layout.model import (
     AttachmentObj,
     BeltRun,
+    LiftObj,
     Link,
     MachineObj,
     PoleObj,
@@ -66,7 +67,7 @@ from flab2bp.sfy.layout.model import (
     Vector,
     WireObj,
 )
-from flab2bp.sfy.layout.validate import _belt_chain, attachment_boxes
+from flab2bp.sfy.layout.validate import _belt_chain, attachment_boxes, lift_box
 from flab2bp.sfy.registry import ClearanceBox, Port, Registry
 from flab2bp.sfy.spec import Designer
 
@@ -150,6 +151,7 @@ class PowerRow:
     machines: tuple[MachineObj, ...]
     attachments: tuple[AttachmentObj, ...] = ()
     belts: tuple[BeltRun, ...] = ()
+    lifts: tuple[LiftObj, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -604,6 +606,7 @@ def _dedicated_poles(
         body for row in rows for obj in row.attachments for body in attachment_boxes(obj, registry)
     ]
     bodies.extend(box for row in rows for belt in row.belts for box in _belt_chain(belt))
+    bodies.extend(lift_box(lift, registry) for row in rows for lift in row.lifts)
     poles: list[Pole] = []
     for index, row in enumerate(rows):
         for m in row.machines:
@@ -692,7 +695,15 @@ def place(
     placed = [PoleObj(next(ids), pole_class, pole.pose) for pole in poles]
     if power_policy is not None and not power_policy.connect:
         return PowerPlan(tuple(placed), (), lines)
-    wires = _chain(poles, placed, ids=ids, wire_class=wire_class, limit=limit, port=pole_port)
+    wires = _chain(
+        poles,
+        placed,
+        ids=ids,
+        wire_class=wire_class,
+        limit=limit,
+        port=pole_port,
+        join_nearest_ends=power_policy is not None and len(rows) == 2,
+    )
     classes = {pole.id: pole.class_name for pole in placed}
     for pick, machine in chosen:
         classes[machine.id] = machine.class_name
@@ -718,8 +729,9 @@ def _chain(
     wire_class: str,
     limit: float,
     port: Port,
+    join_nearest_ends: bool = False,
 ) -> list[WireObj]:
-    """Pole to pole along each row, and the last of one row to the first of the next.
+    """Chain each row, then join consecutive rows at their endpoints.
 
     The row-to-row wire is what makes the build ONE circuit rather than one per
     row, which is what ``power.wires``' walk asks for.  A wire past the limit is
@@ -740,7 +752,15 @@ def _chain(
             wire(poles, placed, a, b, ids, wire_class, limit, port)
             for a, b in itertools.pairwise(line)
         ]
-    for (_, last), (first, _) in itertools.pairwise(ends):
+    for previous, following in itertools.pairwise(ends):
+        last, first = previous[1], following[0]
+        if join_nearest_ends:
+            # Opposing rows have reversed corner offsets. Use the shortest
+            # cross-aisle link while preserving the chain's two-link budget.
+            last, first = min(
+                itertools.product(previous, following),
+                key=lambda pair: math.dist(poles[pair[0]].where, poles[pair[1]].where),
+            )
         out.append(wire(poles, placed, last, first, ids, wire_class, limit, port))
     return out
 
