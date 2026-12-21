@@ -144,3 +144,12 @@ def test_row_pole_tier_controls_capacity(tier: int, expected: int) -> None:
         flow_spec("iron-plate-60"), designer(MARK, registry), registry=registry, pole_class=pole
     )
     assert [p.class_name for p in layout.poles] == [pole] * expected
+
+
+def test_zero_machine_gap_places_constructor_clearances_edge_to_edge() -> None:
+    registry = sfy_registry()
+    (pair,) = direct_pairs(flow_spec("iron-plate-60"))
+    machine = registry.buildables[pair.consumer.machine_class]
+    x0, _, x1, _ = hard_footprint_cm(machine)
+    assert machine_pitch_cm(machine, registry.limits, machine_gap_cm=0) == x1 - x0
+    assert machine_pitch_cm(machine, registry.limits) > x1 - x0

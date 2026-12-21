@@ -296,6 +296,7 @@ def build_section(
     belt_tiers: Sequence[BeltTier],
     ids: Iterator[int],
     deadline: float,
+    machine_gap_cm: float | None = None,
 ) -> ProductionSection:
     """Construct a complete section in a centred local XY frame, on one floor."""
     build = _Construction(registry, lab_map, belt_tiers, ids, deadline)
@@ -369,7 +370,7 @@ def build_section(
         )
     aisle = float(math.ceil(aisle))
     pitch = max(
-        machine_pitch_cm(machine, limits),
+        machine_pitch_cm(machine, limits, machine_gap_cm=machine_gap_cm),
         abs(sin.translation[0]) + abs(sout.translation[0]) + build.lead,
         2 * body_half,
     )

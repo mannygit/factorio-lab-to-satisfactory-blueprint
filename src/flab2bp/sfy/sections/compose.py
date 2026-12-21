@@ -82,6 +82,7 @@ class SectionLayout:
         spec: SfyBuildSpec,
         designer: Designer,
         *,
+        machine_gap_cm: float | None = None,
         time_budget_s: float = 15.0,
         absolute_deadline: float | None = None,
         registry: Registry | None = None,
@@ -97,7 +98,7 @@ class SectionLayout:
                 designer,
                 load_registry() if registry is None else registry,
                 load_lab_map() if lab_map is None else lab_map,
-                deadline,
+                deadline, machine_gap_cm,
             )
         except (
             SectionError,
@@ -261,6 +262,7 @@ def _sections_for(
     lab_map: LabMap,
     ids: Iterator[int],
     deadline: float,
+    machine_gap_cm: float | None = None,
 ) -> tuple[ProductionSection, ...]:
     """Bisect only an oversized unit, never retry a packed factory arrangement."""
     _check_deadline(deadline)
@@ -295,6 +297,7 @@ def _sections_for(
                 belt_tiers=spec.belt_tiers,
                 ids=ids,
                 deadline=deadline,
+                machine_gap_cm=machine_gap_cm,
             )
         (low, high), anchors = _section_frame(section, registry)
         grid = registry.limits.hologram_grid_cm
@@ -319,7 +322,7 @@ def _sections_for(
     return tuple(
         section
         for piece in _partition_group(group, (group.count + 1) // 2)
-        for section in _sections_for(piece, spec, designer, registry, lab_map, ids, deadline)
+        for section in _sections_for(piece, spec, designer, registry, lab_map, ids, deadline, machine_gap_cm)
     )
 
 
@@ -679,7 +682,8 @@ def _lift_class(spec: SfyBuildSpec, registry: Registry, lab_map: LabMap, require
 
 
 def _compose(
-    spec: SfyBuildSpec, designer: Designer, registry: Registry, lab_map: LabMap, deadline: float
+    spec: SfyBuildSpec, designer: Designer, registry: Registry, lab_map: LabMap, deadline: float,
+    machine_gap_cm: float | None = None,
 ) -> SfyPlacement:
     stages = _production_layers(spec)
     if not stages:
@@ -719,7 +723,7 @@ def _compose(
         tuple(
             section
             for group in stage
-            for section in _sections_for(group, spec, designer, registry, lab_map, ids, deadline)
+            for section in _sections_for(group, spec, designer, registry, lab_map, ids, deadline, machine_gap_cm)
         )
         for stage in stages
     )

@@ -138,18 +138,18 @@ def hard_footprint_cm(buildable: Buildable) -> tuple[float, float, float, float]
     )
 
 
-def machine_pitch_cm(buildable: Buildable, limits: Limits) -> float:
+def machine_pitch_cm(buildable: Buildable, limits: Limits, *, machine_gap_cm: float | None = None) -> float:
     """How far apart two of these machines stand, centre to centre.
 
-    The machine's own hard footprint across ``X`` plus one hologram grid step,
-    rounded up to the grid: the grid step is the gap, and it is the game's own
-    smallest move rather than a number chosen here.  Two machines at this pitch
-    are the closest two holograms the build gun will place without a clearance
-    disqualifier and still leave a lane between them.
+    Add the requested minimum gap to the hard width before rounding up to the grid.
+    The default leaves one grid step. Zero permits touching hard clearances.
     """
     grid = _grid(limits)
     x0, _, x1, _ = hard_footprint_cm(buildable)
-    return grid_ceil(x1 - x0 + grid, grid)
+    gap = grid if machine_gap_cm is None else machine_gap_cm
+    if not math.isfinite(gap) or gap < 0:
+        raise RowError("machine_gap_cm must be finite and nonnegative")
+    return grid_ceil(x1 - x0 + gap, grid)
 
 
 def crossing_gap_cm(registry: Registry) -> float:
@@ -340,6 +340,7 @@ def build_row(
     next_id: Iterator[int] | None = None,
     limits: Limits | None = None,
     lab_map: LabMap | None = None,
+    machine_gap_cm: float | None = None,
 ) -> RowGeometry:
     """Lay ``group``'s machines out as one manifold row.
 
@@ -364,7 +365,7 @@ def build_row(
         raise RowError("this spec names no belt, so a row has nothing to carry items on")
 
     inputs, out_port = _ports_for(group, machine)
-    pitch = machine_pitch_cm(machine, limits)
+    pitch = machine_pitch_cm(machine, limits, machine_gap_cm=machine_gap_cm)
     stand = slab_top_cm(registry)
     gap = _row_layer_cm(registry)
     # ``flip`` mirrors the LINE, not the machines: a machine keeps yaw 0 so that
