@@ -69,7 +69,7 @@ from flab2bp.sfy.layout.model import (
     SfyPlacement,
 )
 from flab2bp.sfy.layout.nets import NetPlanner
-from flab2bp.sfy.layout.power import PowerError, PowerPlan, PowerRow
+from flab2bp.sfy.layout.power import POLE_CLASS, PowerError, PowerPlan, PowerRow
 from flab2bp.sfy.layout.power import place as place_power
 from flab2bp.sfy.layout.refusals import GAME_DATA, GAME_LIMITS, refuse
 from flab2bp.sfy.layout.rows import RowPlan, RowPlanner
@@ -147,6 +147,7 @@ class ManifoldRows:
         *,
         time_budget_s: float = 15.0,
         absolute_deadline: float | None = None,
+        pole_class: str = POLE_CLASS,
         registry: Registry | None = None,
         lab_map: LabMap | None = None,
     ) -> SfyPlacement:
@@ -158,6 +159,7 @@ class ManifoldRows:
             spec=spec,
             designer=designer,
             registry=load_registry() if registry is None else registry,
+            pole_class=pole_class,
             lab_map=load_lab_map() if lab_map is None else lab_map,
             budget=WorkBudget(deadline=deadline, limits=WorkLimits(assignments=COLUMN_TRIES)),
         )
@@ -216,6 +218,7 @@ class _Layout:
     registry: Registry
     lab_map: LabMap
     budget: WorkBudget
+    pole_class: str = POLE_CLASS
     ids: Iterator[int] = field(default_factory=lambda: itertools.count(1))
 
     def build(self) -> SfyPlacement:
@@ -316,6 +319,7 @@ class _Layout:
             self.registry,
             ids=self.ids,
             designer=self.designer,
+            pole_class=self.pole_class,
         )
 
     def _description(

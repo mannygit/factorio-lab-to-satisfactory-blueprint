@@ -134,3 +134,13 @@ def test_a_pair_is_measured_at_the_wider_of_its_two_machines() -> None:
     # A centimetre less and it is two, which is the point at which the pairing is
     # given up -- ``_plan_rows`` never lays half a pair.
     assert planner._splits(units, [1], allowance + 1.0) == [2]
+
+
+@pytest.mark.parametrize(("tier", "expected"), [(1, 3), (2, 2), (3, 1)])
+def test_row_pole_tier_controls_capacity(tier: int, expected: int) -> None:
+    registry = sfy_registry()
+    pole = f"Build_PowerPoleMk{tier}_C"
+    layout = strategy.ManifoldRows().lay_out(
+        flow_spec("iron-plate-60"), designer(MARK, registry), registry=registry, pole_class=pole
+    )
+    assert [p.class_name for p in layout.poles] == [pole] * expected

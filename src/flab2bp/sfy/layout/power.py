@@ -424,10 +424,10 @@ def _grid_round(value: float, grid: float) -> float:
 
 
 def _stand(
-    row: PowerRow, count: int, registry: Registry, grid: float, designer: Designer
+    row: PowerRow, count: int, registry: Registry, grid: float, designer: Designer, pole_class: str = POLE_CLASS
 ) -> tuple[list[Pose], str]:
     """``count`` pole poses along this row, and which band they stand in."""
-    pole = registry.buildables[POLE_CLASS]
+    pole = registry.buildables[pole_class]
     origin = Pose(0.0, 0.0, 0.0, 0.0)
     spans = [box_bounds(box, origin) for box in pole.clearance]
     depth = max((high[1] - low[1] for low, high in spans), default=0.0)
@@ -453,7 +453,7 @@ def _stand(
             return poses, where
     raise PowerError(
         "room",
-        f"no y in this row holds a {POLE_CLASS} whose box meets no hard box",
+        f"no y in this row holds a {pole_class} whose box meets no hard box",
     )
 
 
@@ -531,8 +531,8 @@ def place(
     """
     if not rows or not any(row.machines for row in rows):
         return PowerPlan((), (), ())
-    if pole_class != POLE_CLASS:
-        raise PowerError("port", f"this module stands {POLE_CLASS}, not {pole_class}")
+    if pole_class not in ("Build_PowerPoleMk1_C", POLE_CLASS, "Build_PowerPoleMk3_C"):
+        raise PowerError("port", f"expected a Mk.1–3 power pole, got {pole_class}")
     grid = pole_grid_cm(registry, pole_class)
     limit = wire_limit_cm(registry, wire_class)
     budget = machine_budget(registry, pole_class)
@@ -542,7 +542,7 @@ def place(
         poles: list[Pole] = []
         wheres: list[str] = []
         for index, row in enumerate(rows):
-            poses, where = _stand(row, counts[index], registry, grid, designer)
+            poses, where = _stand(row, counts[index], registry, grid, designer, pole_class)
             wheres.append(where)
             poles += [Pole(index, pose, _port_at(pose, pole_port)) for pose in poses]
         chosen, short = _plan_wires(rows, poles, registry, limit=limit, capacity=budget)
