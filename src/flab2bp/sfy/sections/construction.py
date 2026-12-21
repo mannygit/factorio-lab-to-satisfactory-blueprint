@@ -348,6 +348,7 @@ def build_section[Group: SfyMachineGroup | UnconfiguredRow](
     belt_gap_cm: float = 0.0,
     row_count: Literal[1, 2] | None = None,
     collector_turn: Literal["splitter", "belt"] = "splitter",
+    reserve_bend_space: bool = False,
     power_policy: PerMachinePower | None = None,
     pole_class: str = POLE_CLASS,
 ) -> ProductionSection[Group]:
@@ -357,6 +358,7 @@ def build_section[Group: SfyMachineGroup | UnconfiguredRow](
     belt_gap_cm is the minimum clear distance from the machine footprint to
     each splitter and merger body. UnconfiguredRow leaves recipes unassigned.
     Choose "belt" to bend the two output belts directly into the collector.
+    Set reserve_bend_space to keep that collector position when using splitters.
     A power policy places poles relative to each machine after centring.
     """
     if row_count is not None and (type(row_count) is not int or row_count not in (1, 2)):
@@ -601,7 +603,7 @@ def build_section[Group: SfyMachineGroup | UnconfiguredRow](
                 )
             )
         )
-        if collector_turn == "belt":
+        if collector_turn == "belt" or reserve_bend_space:
             # Let the entire swept width clear the merger before turning.
             collector_x = max(
                 collector_x,

@@ -306,6 +306,25 @@ def test_two_by_two_shared_feed_and_wired_machine_corners(
     assert {"power.wires", "roundtrip", "ports.position"} <= set(report.checks_run)
 
 
+def test_corner_splitters_preserve_the_collector_and_mk1_belts() -> None:
+    from examples.constructor_duo import constructor_2x2
+
+    p = constructor_2x2()
+    assert Counter(a.class_name for a in p.attachments) == {SPLITTER_CLASS: 4, MERGER_CLASS: 5}
+    assert len(p.belts) == 15 and len(p.links) == 30 and len(p.wires) == 7
+    assert all(b.class_name == "Build_ConveyorBeltMk1_C" and len(b.points) == 2 for b in p.belts)
+    collector = min(
+        (a for a in p.attachments if a.class_name == MERGER_CLASS), key=lambda a: a.pose.x
+    )
+    corners = [a for a in p.attachments if a.class_name == SPLITTER_CLASS and a.pose.x < -800]
+    assert collector.pose.x == -1091
+    assert {a.pose.y for a in corners} == {-1600, 1600}
+    for corner in corners:
+        assert corner.pose.x == collector.pose.x
+        (belt,) = [link.b[0] for link in p.links if link.a[0] == corner.id]
+        assert any(link.a[0] == belt and link.b[0] == collector.id for link in p.links)
+
+
 def test_two_rows_are_required_when_requested(resources: Resources) -> None:
     registry, lab_map, _ = resources
     frame = designer("mk1", registry)

@@ -72,7 +72,8 @@ def constructor_2x2(
         row_count=2,
         machine_gap_cm=0,
         belt_gap_cm=belt_gap_cm,
-        collector_turn="belt",
+        collector_turn="splitter",
+        reserve_bend_space=True,
         pole_class="Build_PowerPoleMk1_C",
         power_policy=power_policy,
     )

@@ -329,8 +329,8 @@ sbp, sbpcfg = blueprint_pair(section)
 ```
 
 The section has one right-hand feed. Each of the two central splitters feeds
-an opposing pair. Four mergers collect the machine outputs. Two curved belts
-take the rows to a fifth merger on the left. Connect power to any pole and
+an opposing pair. Four mergers collect the machine outputs. Two corner
+splitters feed the fifth merger on the left. Connect power to any pole and
 set the same recipe on all four machines. The common Mk.1 feed and outlet
 each carry up to 60 items per minute.
 
@@ -338,7 +338,8 @@ In `build_section`, set `row_count=2` to require opposing rows. If the
 designer is too small this raises a bounds error. Set `row_count=1` to
 keep the machines side by side or omit it for automatic selection.
 `collector_turn="belt"` uses belt bends in place of the default corner
-splitters. The pole position follows each machine's orientation.
+splitters. The example uses `reserve_bend_space=True` so the outlet stays in
+the same place with either turn. The pole position follows each machine's orientation.
 
 `build_row`, `build_section` and `ManifoldRows().lay_out` accept these options.
 
