@@ -34,6 +34,7 @@ import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 from flab2bp.sfy.geometry import box_bounds, world_port
 from flab2bp.sfy.labmap import LabMap, load_lab_map, machine_class
@@ -42,9 +43,12 @@ from flab2bp.sfy.layout.model import (
     BeltRun,
     Link,
     MachineObj,
+    PoleObj,
     Pose,
+    SfyPlacement,
     SplinePoint,
     Vector,
+    WireObj,
     belt_ends,
 )
 from flab2bp.sfy.layout.splines import concat, incline, straight
@@ -57,12 +61,16 @@ from flab2bp.sfy.registry import Buildable, ClearanceBox, Limits, Port, Registry
 from flab2bp.sfy.spec import FOUNDATION_CLASS, Designer, DirectPair, SfyMachineGroup
 from flab2bp.spec import BeltTier
 
+if TYPE_CHECKING:
+    from flab2bp.sfy.layout.power import PerMachinePower
+
 __all__ = [
     "MERGER_CLASS",
     "SPLITTER_CLASS",
     "ChainEnd",
     "RowError",
     "RowGeometry",
+    "UnconfiguredRow",
     "build_pair",
     "build_row",
     "crossing_gap_cm",
@@ -138,7 +146,9 @@ def hard_footprint_cm(buildable: Buildable) -> tuple[float, float, float, float]
     )
 
 
-def machine_pitch_cm(buildable: Buildable, limits: Limits, *, machine_gap_cm: float | None = None) -> float:
+def machine_pitch_cm(
+    buildable: Buildable, limits: Limits, *, machine_gap_cm: float | None = None
+) -> float:
     """How far apart two of these machines stand, centre to centre.
 
     Add the requested minimum gap to the hard width before rounding up to the grid.
@@ -272,6 +282,22 @@ def _lane_is_clear(y: float, z: float, bands: Sequence[_Band], body: _Band) -> b
 
 
 @dataclass(frozen=True, slots=True)
+class UnconfiguredRow:
+    """Blank manufacturers with one input and one output, ready to set in game.
+
+    There is no production spec. Belts carry no item or rate yet and use the
+    slowest tier supplied to build_row. Pass one tier to select it explicitly.
+    """
+
+    machine_class: str
+    count: int
+
+    def __post_init__(self) -> None:
+        if type(self.count) is not int or self.count < 1:
+            raise RowError("an unconfigured row needs a positive integer machine count")
+
+
+@dataclass(frozen=True, slots=True)
 class ChainEnd:
     """One open end of the row: where the next stage wires a belt.
 
@@ -317,6 +343,20 @@ class RowGeometry:
     y_min_cm: float
     x_max_cm: float
     y_max_cm: float
+    poles: tuple[PoleObj, ...] = ()
+    wires: tuple[WireObj, ...] = ()
+
+    def placement(self, designer: Designer) -> SfyPlacement:
+        """Keep all row actors and connections together, in the row's local frame."""
+        return SfyPlacement(
+            designer=designer,
+            machines=self.machines,
+            attachments=self.attachments,
+            belts=self.belts,
+            links=self.links,
+            poles=self.poles,
+            wires=self.wires,
+        )
 
     @property
     def width_cm(self) -> float:
@@ -331,7 +371,7 @@ class RowGeometry:
 
 
 def build_row(
-    group: SfyMachineGroup,
+    group: SfyMachineGroup | UnconfiguredRow,
     registry: Registry,
     *,
     designer: Designer,
@@ -341,8 +381,16 @@ def build_row(
     limits: Limits | None = None,
     lab_map: LabMap | None = None,
     machine_gap_cm: float | None = None,
+    belt_gap_cm: float = 0.0,
+    power_policy: PerMachinePower | None = None,
+    pole_class: str | None = None,
 ) -> RowGeometry:
     """Lay ``group``'s machines out as one manifold row.
+
+    ``belt_gap_cm`` leaves at least that much space between the machine's hard
+    face and the splitter or merger body. The belt also spans the recessed ports.
+    Set ``power_policy`` for dedicated poles, or just ``pole_class`` for shared
+    poles. Omit both to leave power to the enclosing layout.
 
     ``next_id`` is the build's own numbering, so that Task 8 can merge rows
     without renumbering them; it defaults to a fresh count for a row built on
@@ -354,6 +402,8 @@ def build_row(
     a property of the whole build, not of one row -- so a placement made of one
     row alone will fault ``slab.under_every_foot`` until the floor is under it.
     """
+    if not math.isfinite(belt_gap_cm) or belt_gap_cm < 0:
+        raise RowError("belt_gap_cm must be finite and nonnegative")
     limits = registry.limits if limits is None else limits
     lab_map = load_lab_map() if lab_map is None else lab_map
     ids = itertools.count(1) if next_id is None else next_id
@@ -380,9 +430,15 @@ def build_row(
             id=next(ids),
             class_name=group.machine_class,
             pose=Pose(sign * index * pitch, 0.0, stand, 0.0),
-            recipe_class=group.recipe_class,
-            clock=group.clock if index < group.count - 1 else group.last_clock,
-            somersloops=group.somersloops,
+            recipe_class="" if isinstance(group, UnconfiguredRow) else group.recipe_class,
+            clock=(
+                Fraction(1)
+                if isinstance(group, UnconfiguredRow)
+                else group.clock
+                if index < group.count - 1
+                else group.last_clock
+            ),
+            somersloops=0 if isinstance(group, UnconfiguredRow) else group.somersloops,
         )
         for index in range(group.count)
     )
@@ -408,6 +464,7 @@ def build_row(
             grid=grid,
             belt_z=belt_z,
             bands=bands,
+            belt_gap_cm=belt_gap_cm,
             placed=placed,
             designer=designer,
             machines=machines,
@@ -429,6 +486,7 @@ def build_row(
         grid=grid,
         belt_z=belt_z,
         bands=bands,
+        belt_gap_cm=belt_gap_cm,
         machines=machines,
         tiers=tiers,
         yaw=yaw,
@@ -438,7 +496,21 @@ def build_row(
         links=links,
     )
 
-    low, high = _extents(registry, machines, tuple(attachments), tuple(belts))
+    poles: tuple[PoleObj, ...] = ()
+    wires: tuple[WireObj, ...] = ()
+    if power_policy is not None or pole_class is not None:
+        from flab2bp.sfy.layout.power import POLE_CLASS, PowerRow, place
+
+        plan = place(
+            [PowerRow(machines, tuple(attachments), tuple(belts))],
+            registry,
+            ids=ids,
+            designer=designer,
+            pole_class=POLE_CLASS if pole_class is None else pole_class,
+            power_policy=power_policy,
+        )
+        poles, wires = plan.poles, plan.wires
+    low, high = _extents(registry, machines, attachments, belts, poles)
     _fits(low, high, designer)
     feet = _footprint(registry, machines)
     return RowGeometry(
@@ -453,6 +525,8 @@ def build_row(
         belts=tuple(belts),
         links=tuple(links),
         machine_footprint_cm=feet,
+        poles=poles,
+        wires=wires,
         x_min_cm=low[0],
         y_min_cm=low[1],
         x_max_cm=high[0],
@@ -470,6 +544,8 @@ def build_pair(
     next_id: Iterator[int] | None = None,
     limits: Limits | None = None,
     lab_map: LabMap | None = None,
+    machine_gap_cm: float | None = None,
+    belt_gap_cm: float = 0.0,
 ) -> RowGeometry:
     """Two groups whose machines match one for one, laid as one row facing itself.
 
@@ -496,6 +572,8 @@ def build_pair(
     are its ``chain_in`` and the consumers' merger chain is its ``chain_out``, so
     every stage above this one composes it exactly as it composes a single row.
     """
+    if not math.isfinite(belt_gap_cm) or belt_gap_cm < 0:
+        raise RowError("belt_gap_cm must be finite and nonnegative")
     limits = registry.limits if limits is None else limits
     lab_map = load_lab_map() if lab_map is None else lab_map
     ids = itertools.count(1) if next_id is None else next_id
@@ -510,12 +588,14 @@ def build_pair(
     eater_inputs, eater_out = _ports_for(pair.consumer, eater)
     eater_in = dict(eater_inputs)[pair.item]
 
-    pitch = max(machine_pitch_cm(maker, limits), machine_pitch_cm(eater, limits))
+    pitch = max(
+        machine_pitch_cm(part, limits, machine_gap_cm=machine_gap_cm) for part in (maker, eater)
+    )
     stand = slab_top_cm(registry)
     gap = _row_layer_cm(registry)
     sign = -1.0 if flip else 1.0
     yaw = 180.0 if flip else 0.0
-    line = _pair_line_cm(maker, eater, maker_out, eater_in, limits)
+    line = _pair_line_cm(maker, eater, maker_out, eater_in, limits, belt_gap_cm)
 
     machines = tuple(
         MachineObj(
@@ -552,6 +632,7 @@ def build_pair(
                 grid=grid,
                 belt_z=belt_z,
                 bands=_hard_bands(maker, makers[0].pose),
+                belt_gap_cm=belt_gap_cm,
                 placed=placed,
                 designer=designer,
                 machines=makers,
@@ -572,6 +653,7 @@ def build_pair(
         grid=grid,
         belt_z=belt_z,
         bands=_hard_bands(eater, eaters[0].pose),
+        belt_gap_cm=belt_gap_cm,
         machines=eaters,
         tiers=tiers,
         yaw=yaw,
@@ -622,7 +704,12 @@ def build_pair(
 
 
 def _pair_line_cm(
-    maker: Buildable, eater: Buildable, out_port: Port, in_port: Port, limits: Limits
+    maker: Buildable,
+    eater: Buildable,
+    out_port: Port,
+    in_port: Port,
+    limits: Limits,
+    belt_gap_cm: float = 0.0,
 ) -> float:
     """How far the consumer line stands from the producer line, in whole centimetres.
 
@@ -636,7 +723,7 @@ def _pair_line_cm(
     maker_y1 = hard_footprint_cm(maker)[3]
     eater_y0 = hard_footprint_cm(eater)[1]
     belt = out_port.translation[1] - in_port.translation[1] + shortest_belt_cm(limits)
-    boxes = maker_y1 - eater_y0 + 1.0
+    boxes = maker_y1 - eater_y0 + max(1.0, belt_gap_cm)
     return float(math.ceil(max(belt, boxes)))
 
 
@@ -664,7 +751,7 @@ def _footprint(
 
 
 def _ports_for(
-    group: SfyMachineGroup, machine: Buildable
+    group: SfyMachineGroup | UnconfiguredRow, machine: Buildable
 ) -> tuple[tuple[tuple[str, Port], ...], Port]:
     """Which machine port each input item arrives at, and where the output leaves.
 
@@ -682,6 +769,15 @@ def _ports_for(
         (port for port in belt_ports if port.direction == "output"),
         key=lambda port: port.translation[0],
     )
+    if isinstance(group, UnconfiguredRow):
+        if (
+            machine.native_class != "FGBuildableManufacturer"
+            or len(in_ports) != 1
+            or len(out_ports) != 1
+            or any(p.kind == "pipe" for p in machine.ports)
+        ):
+            raise RowError("an unconfigured row requires one belt input and one belt output")
+        return (("", in_ports[0]),), out_ports[0]
     items = sorted(group.inputs_per_machine)
     if len(items) > len(in_ports):
         raise RowError(
@@ -704,7 +800,7 @@ def _lay_input_chain(
     registry: Registry,
     lab_map: LabMap,
     limits: Limits,
-    group: SfyMachineGroup,
+    group: SfyMachineGroup | UnconfiguredRow,
     item_id: str,
     port: Port,
     *,
@@ -722,6 +818,7 @@ def _lay_input_chain(
     attachments: list[AttachmentObj],
     belts: list[BeltRun],
     links: list[Link],
+    belt_gap_cm: float,
     line_y: float = 0.0,
 ) -> ChainEnd:
     """One splitter chain and its feeders, at the shallowest depth that works."""
@@ -743,7 +840,7 @@ def _lay_input_chain(
             shortest_belt_cm(limits),
             port_y - min(band.y0 for band in bands) + BELT_CLEARANCE_HALF_WIDTH_CM + 1,
         )
-        if len(group.inputs_per_machine) > 1
+        if not isinstance(group, UnconfiguredRow) and len(group.inputs_per_machine) > 1
         else 0.0
     )
     # Moving a chain outwards lengthens only its flat departure. The descent
@@ -763,6 +860,9 @@ def _lay_input_chain(
     # Reserve the departure, descent and machine approach before rounding the
     # chain outwards to a whole centimetre.
     y = float(math.floor(port_y - abs(side.translation[1]) - drop - lead - arrival))
+    if belt_gap_cm:
+        face = min(band.y0 for band in bands)
+        y = min(y, float(math.floor(face - body.y1 - belt_gap_cm)))
     if placed:
         y = min(y, placed[-1][0] - grid)
     while True:
@@ -778,7 +878,11 @@ def _lay_input_chain(
         # The body clearance and connector offsets need not be grid multiples.
         y -= 1.0
 
-    per_machine = _per_machine(group.inputs_per_machine[item_id], group)
+    per_machine = (
+        [Fraction(0)] * group.count
+        if isinstance(group, UnconfiguredRow)
+        else _per_machine(group.inputs_per_machine[item_id], group)
+    )
     tail = [sum(per_machine[index:], Fraction(0)) for index in range(group.count)]
 
     first: AttachmentObj | None = None
@@ -842,7 +946,7 @@ def _lay_output_chain(
     registry: Registry,
     lab_map: LabMap,
     limits: Limits,
-    group: SfyMachineGroup,
+    group: SfyMachineGroup | UnconfiguredRow,
     port: Port,
     *,
     grid: float,
@@ -855,12 +959,13 @@ def _lay_output_chain(
     attachments: list[AttachmentObj],
     belts: list[BeltRun],
     links: list[Link],
+    belt_gap_cm: float,
     line_y: float = 0.0,
 ) -> ChainEnd:
     """The merger chain every machine's output drains into."""
     merger = registry.buildables[MERGER_CLASS]
     through_in, through_out, side = _attachment_ports(merger, "input", flip=yaw != 0.0)
-    item_id = sorted(group.outputs_per_machine)[0]
+    item_id = "" if isinstance(group, UnconfiguredRow) else sorted(group.outputs_per_machine)[0]
     port_y = line_y + port.translation[1]
 
     # The mirror of the input chain's: the machine's output port drains into the
@@ -868,10 +973,17 @@ def _lay_output_chain(
     # shortest belt the game allows.
     body = _attachment_band(registry, MERGER_CLASS)
     y = float(math.ceil(port_y + abs(side.translation[1]) + shortest_belt_cm(limits)))
+    if belt_gap_cm:
+        face = max(band.y1 for band in bands)
+        y = max(y, float(math.ceil(face - body.y0 + belt_gap_cm)))
     while not _lane_is_clear(y, belt_z, bands, body):
         y += 1.0
 
-    per_machine = _per_machine(group.outputs_per_machine[item_id], group)
+    per_machine = (
+        [Fraction(0)] * group.count
+        if isinstance(group, UnconfiguredRow)
+        else _per_machine(group.outputs_per_machine[item_id], group)
+    )
     head = [sum(per_machine[: index + 1], Fraction(0)) for index in range(group.count)]
 
     last: AttachmentObj | None = None
@@ -1107,6 +1219,7 @@ def _extents(
     machines: Sequence[MachineObj],
     attachments: Sequence[AttachmentObj],
     belts: Sequence[BeltRun],
+    poles: Sequence[PoleObj] = (),
 ) -> tuple[Vector, Vector]:
     """The whole row's reach, over every clearance box and every belt's own.
 
@@ -1116,7 +1229,7 @@ def _extents(
     """
     lows: list[Vector] = []
     highs: list[Vector] = []
-    standing: list[MachineObj | AttachmentObj] = [*machines, *attachments]
+    standing: list[MachineObj | AttachmentObj | PoleObj] = [*machines, *attachments, *poles]
     for placed in standing:
         buildable = registry.buildables[placed.class_name]
         for box in buildable.clearance:

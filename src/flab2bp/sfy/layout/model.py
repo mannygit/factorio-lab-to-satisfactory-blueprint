@@ -169,7 +169,7 @@ class Pose:
 
 @dataclass(frozen=True, slots=True)
 class MachineObj:
-    """One production building running one recipe.
+    """One production building. An empty recipe_class leaves it unconfigured.
 
     ``clock`` is the requested potential as a fraction of 100 % and
     ``somersloops`` how many sit in the production-boost slots. Both are written

@@ -27,19 +27,31 @@ from flab2bp.lab.url import Game, parse_url
 from flab2bp.layout.base import NoValidLayout
 from flab2bp.sfy.archive import Reader
 from flab2bp.sfy.codec import Blueprint, read_sbp, read_sbp_file, write_sbp
-from flab2bp.sfy.geometry import world_port
+from flab2bp.sfy.geometry import Vector, world_port
 from flab2bp.sfy.header import BlueprintHeader, read_header
 from flab2bp.sfy.labmap import load_lab_map
 from flab2bp.sfy.layout import power
 from flab2bp.sfy.layout.emit import decode, emit
-from flab2bp.sfy.layout.manifold import RowGeometry, build_row
-from flab2bp.sfy.layout.model import SfyPlacement
+from flab2bp.sfy.layout.floor import foundations
+from flab2bp.sfy.layout.manifold import (
+    MERGER_CLASS,
+    SPLITTER_CLASS,
+    RowError,
+    RowGeometry,
+    UnconfiguredRow,
+    build_row,
+)
+from flab2bp.sfy.layout.model import AttachmentObj, MachineObj, PoleObj, Pose, SfyPlacement
 from flab2bp.sfy.layout.strategy import ManifoldRows
-from flab2bp.sfy.layout.validate import validate
+from flab2bp.sfy.layout.validate import attachment_boxes, validate
+from flab2bp.sfy.properties import Array, Object
+from flab2bp.sfy.query import find
 from flab2bp.sfy.rates import spec_from_flow
 from flab2bp.sfy.registry import Registry, load_registry
+from flab2bp.sfy.sections.model import transform_placement
 from flab2bp.sfy.spec import Designer, SfyBuildSpec, SfyMachineGroup, designer
-from flab2bp.sfy.templates import TemplateLibrary
+from flab2bp.sfy.templates import TemplateError, TemplateLibrary
+from flab2bp.sfy.trailers import PowerLineTrailer
 from tests.sfy.conftest import fixture_paths
 
 FLOWS = Path(__file__).resolve().parents[1] / "fixtures" / "sfy_flows"
@@ -150,9 +162,10 @@ def test_the_pole_stands_on_the_grid_its_own_hologram_snaps_to() -> None:
 def test_a_poles_soft_box_meets_no_hard_box_in_the_row() -> None:
     row = _constructor_row()
     plan = _plan(row)
+    standing: list[MachineObj | AttachmentObj] = [*row.machines, *row.attachments]
     hard = [
         power.box_bounds(box, obj.pose)
-        for obj in (*row.machines, *row.attachments)
+        for obj in standing
         for box in _registry().buildables[obj.class_name].clearance
         if not box.soft
     ]
@@ -171,7 +184,8 @@ def test_every_wire_is_inside_the_length_the_registry_gives_its_class() -> None:
     row = _constructor_row()
     plan = _plan(row)
     limit = _registry().limits.wire_max_cm[power.WIRE_CLASS]
-    placed = {obj.id: obj for obj in (*row.machines, *plan.poles)}
+    connected: list[MachineObj | PoleObj] = [*row.machines, *plan.poles]
+    placed = {obj.id: obj for obj in connected}
     for wire in plan.wires:
         ends = [
             world_port(
@@ -296,7 +310,8 @@ def test_an_authored_wire_carries_what_the_games_own_wires_carry() -> None:
     for _header, data in wires:
         assert tuple(p.tag.name for p in data.properties) in fixture
         instances = next(p.value for p in data.properties if p.tag.name == "mWireInstances")
-        assert instances.items == ()
+        assert isinstance(instances, Array) and instances.items == ()
+        assert isinstance(data.trailer, PowerLineTrailer)
         assert len(data.trailer.connections) == 2
 
 
@@ -320,10 +335,12 @@ def test_both_connection_components_list_the_wire_the_way_the_game_does() -> Non
     for header, data in blueprint.objects:
         if header.class_name != power.WIRE_CLASS:
             continue
+        assert isinstance(data.trailer, PowerLineTrailer)
         for ref in data.trailer.connections:
             _, component = index[ref.path]
             listed = next(p.value for p in component.properties if p.tag.name == "mWires")
-            assert header.path in [item.ref.path for item in listed.items]
+            assert isinstance(listed, Array)
+            assert any(isinstance(v, Object) and v.ref.path == header.path for v in listed.items)
 
 
 def test_a_two_row_build_refuses_rather_than_authoring_a_wire_it_cannot_reach() -> None:
@@ -448,3 +465,141 @@ def test_a_gap_in_the_game_data_is_not_reported_as_a_pole_that_will_not_fit() ->
     with pytest.raises(power.PowerError) as unreachable:
         power.wire_limit_cm(reachless, power.WIRE_CLASS)
     assert unreachable.value.cause == "limits"
+
+
+def test_blank_constructor_duo_keeps_its_belts_and_own_poles_in_the_file() -> None:
+    r = _registry()
+    frame = designer("mk1", r)
+    ids = itertools.count(1)
+    row = build_row(
+        UnconfiguredRow("Build_ConstructorMk1_C", 2),
+        r,
+        designer=frame,
+        belt_tiers=_spec("iron-plate-60").belt_tiers,
+        machine_gap_cm=0,
+        belt_gap_cm=90,
+        pole_class="Build_PowerPoleMk1_C",
+        power_policy=power.PerMachinePower(position="rear-left", connect=True),
+        next_id=ids,
+    )
+    assert row.pitch_cm == 800
+    assert row.width_cm == 1600
+    assert len(row.belts) == 6 and len(row.links) == 12
+    assert len(row.poles) == 2 and len(row.wires) == 3
+    assert [a.class_name for a in row.attachments] == [SPLITTER_CLASS] * 2 + [MERGER_CLASS] * 2
+    assert all(not b.item_id and not b.items_per_second for b in row.belts)
+    for node in row.attachments:
+        for body in attachment_boxes(node, r):
+            gap = abs(body.centre[1]) - body.reach[1] - row.machine_footprint_cm[3]
+            assert 90 <= gap < 91
+
+    # Face the inputs, feed from screen right. Rotate the entire row together.
+    placed = transform_placement(row.placement(frame), (row.pitch_cm / 2, 0, 0), 180)
+    assert [m.pose.x for m in placed.machines] == [400, -400]
+    wires = {(w.link.a[0], w.link.b[0]) for w in placed.wires}
+    assert (placed.poles[0].id, placed.poles[1].id) in wires
+    for machine, pole in zip(placed.machines, placed.poles, strict=True):
+        assert pole.pose.x < machine.pose.x
+        assert pole.pose.y > machine.pose.y
+        assert (pole.id, machine.id) in wires
+        assert pole.class_name == "Build_PowerPoleMk1_C"
+        assert not machine.recipe_class
+        feed = next(link.a[0] for link in placed.links if link.b == (machine.id, "Input0"))
+        drain = next(link.b[0] for link in placed.links if link.a == (machine.id, "Output0"))
+        source = next(link.a[0] for link in placed.links if link.b[0] == feed)
+        sink = next(link.b[0] for link in placed.links if link.a[0] == drain)
+        assert source == next(
+            a.id
+            for a in placed.attachments
+            if a.class_name == SPLITTER_CLASS and a.pose.x == machine.pose.x
+        )
+        assert sink == next(
+            a.id
+            for a in placed.attachments
+            if a.class_name == MERGER_CLASS and a.pose.x == machine.pose.x
+        )
+
+    on_floor = replace(placed, foundations=foundations(frame, r, ids))
+    report = validate(on_floor, None, r, library=_library())
+    assert not report.errors
+    assert {"power.wires", "roundtrip", "ports.position"} <= set(report.checks_run)
+    saved = read_sbp(write_sbp(_emit(placed)))
+    assert decode(saved, r) == placed
+    for header, data in saved.objects:
+        if header.class_name == "Build_ConstructorMk1_C":
+            assert find(data.properties, "mCurrentRecipe") is None
+    with pytest.raises(TemplateError, match="no unconfigured template"):
+        replace(_library(), unconfigured={}).instantiate(
+            row.machine_class, 100, row.machines[0].pose.transform(), unconfigured=True
+        )
+
+
+def test_custom_power_policy_sees_socket_and_preserves_pairing_even_when_swapped() -> None:
+    r = _registry()
+    row = _constructor_row(2)
+    seen: list[int] = []
+
+    def swapped(machine: MachineObj, socket: Vector) -> Pose:
+        seen.append(machine.id)
+        assert socket == world_port(
+            machine.pose.transform(), power.power_port(r, machine.class_name)
+        )
+        other = next(obj for obj in row.machines if obj.id != machine.id)
+        return Pose(other.pose.x + 350, -550, machine.pose.z, 0)
+
+    plan = power.place(
+        (power.PowerRow(row.machines, row.attachments, row.belts),),
+        r,
+        ids=itertools.count(1000),
+        designer=_frame(2),
+        power_policy=power.PerMachinePower(swapped),
+    )
+    assert seen == [m.id for m in row.machines]
+    assert plan.poles[0].pose.x > plan.poles[1].pose.x
+    for pole, machine in zip(plan.poles, row.machines, strict=True):
+        assert any(w.link.a[0] == pole.id and w.link.b[0] == machine.id for w in plan.wires)
+
+
+def test_per_machine_options_are_explicit_and_checked() -> None:
+    def build(policy: power.PerMachinePower, gap: float = 0) -> RowGeometry:
+        return build_row(
+            _constructor_group(2),
+            _registry(),
+            designer=_frame(2),
+            belt_tiers=_spec("iron-plate-60").belt_tiers,
+            power_policy=policy,
+            belt_gap_cm=gap,
+            flip=True,
+        )
+
+    row = build(power.PerMachinePower("front-right", connect=False))
+    assert len(row.poles) == 2 and not row.wires
+    for pole, machine in zip(row.poles, row.machines, strict=True):
+        assert pole.pose.x < machine.pose.x and pole.pose.y > machine.pose.y
+    for bad in (-1, math.nan, math.inf):
+        with pytest.raises(RowError, match="belt_gap_cm"):
+            build(power.PerMachinePower(), bad)
+    with pytest.raises(power.PowerError, match="overlaps"):
+        build(power.PerMachinePower(lambda m, _: m.pose))
+    with pytest.raises(power.PowerError, match="cannot reach"):
+        build(power.PerMachinePower(lambda m, _: Pose(1e6, 0, m.pose.z, 0)))
+    with pytest.raises(RowError, match="positive integer"):
+        UnconfiguredRow("Build_ConstructorMk1_C", 0)
+
+
+@pytest.mark.parametrize("gap", [0.0, 90.0])
+def test_manifold_strategy_applies_machine_power_after_packing(gap: float) -> None:
+    r = _registry()
+    spec = _spec("iron-plate-60")
+    layout = ManifoldRows().lay_out(
+        spec,
+        designer("mk3", r),
+        registry=r,
+        machine_gap_cm=0,
+        belt_gap_cm=gap,
+        power_policy=power.PerMachinePower(),
+        pole_class="Build_PowerPoleMk1_C",
+    )
+    assert len(layout.poles) == len(layout.machines) == 6
+    assert len(layout.wires) == 11
+    assert validate(layout, spec, r, library=_library()).ok

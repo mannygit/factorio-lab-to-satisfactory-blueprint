@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
 
@@ -136,6 +136,9 @@ class TemplateLibrary:
     """One template per buildable class, taken from the fixture blueprints."""
 
     templates: dict[str, Template]
+    # A configured manufacturer's inventory filters belong to its recipe.
+    # Keep a genuine blank alongside the usual first template where available.
+    unconfigured: dict[str, Template] = field(default_factory=dict)
 
     @property
     def classes(self) -> tuple[str, ...]:
@@ -152,22 +155,34 @@ class TemplateLibrary:
         current game will load.
         """
         templates: dict[str, Template] = {}
+        unconfigured: dict[str, Template] = {}
         for path in paths:
             bp = read_sbp_file(path)
             if bp.header.save_version < TEMPLATE_MIN_SAVE_VERSION:
                 continue
             index = {h.path: (h, d) for h, d in bp.objects}
             for h, d in bp.objects:
-                if h.kind != ACTOR or h.class_name in templates:
+                if h.kind != ACTOR or h.class_name in unconfigured:
+                    continue
+                recipe = find(d.properties, CURRENT_RECIPE)
+                blank = (
+                    (recipe is None or (isinstance(recipe, Object) and recipe.ref.is_null))
+                    and find(d.properties, "mInputInventory") is not None
+                    and find(d.properties, "mOutputInventory") is not None
+                )
+                if h.class_name in templates and not blank:
                     continue
                 refs = d.components or ()
                 if any(ref.path not in index for ref in refs):
                     continue  # an actor whose components are not all in the file
-                templates[h.class_name] = Template(h, d, tuple(index[r.path] for r in refs))
+                template = Template(h, d, tuple(index[r.path] for r in refs))
+                templates.setdefault(h.class_name, template)
+                if blank:
+                    unconfigured[h.class_name] = template
         _add_modern_pump(templates)
         _add_modern_small_wide_sign(templates)
         _add_modern_painted_beam(templates)
-        return cls(templates)
+        return cls(templates, unconfigured)
 
     def instantiate(
         self,
@@ -176,6 +191,7 @@ class TemplateLibrary:
         transform: Transform,
         *,
         connections: tuple[ObjectRef, ObjectRef] | None = None,
+        unconfigured: bool = False,
     ) -> tuple[tuple[ObjectHeader, ObjectData], ...]:
         """A fresh copy of one template actor and its components.
 
@@ -194,9 +210,10 @@ class TemplateLibrary:
         class, so they cannot be handed to something that has no use for them.
         """
         try:
-            template = self.templates[class_name]
+            template = (self.unconfigured if unconfigured else self.templates)[class_name]
         except KeyError:
-            raise TemplateError(f"no template for {class_name}") from None
+            kind = "unconfigured " if unconfigured else ""
+            raise TemplateError(f"no {kind}template for {class_name}") from None
         old_path = template.header.path
         new_path = f"{ACTOR_PATH_PREFIX}{class_name}_{name_id}"
         out: list[tuple[ObjectHeader, ObjectData]] = [

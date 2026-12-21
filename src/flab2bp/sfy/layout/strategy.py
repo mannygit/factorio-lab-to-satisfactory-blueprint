@@ -38,6 +38,7 @@ where it cannot lay one it refuses with
 from __future__ import annotations
 
 import itertools
+import math
 import time
 from collections import Counter
 from collections.abc import Iterator, Sequence
@@ -69,7 +70,7 @@ from flab2bp.sfy.layout.model import (
     SfyPlacement,
 )
 from flab2bp.sfy.layout.nets import NetPlanner
-from flab2bp.sfy.layout.power import POLE_CLASS, PowerError, PowerPlan, PowerRow
+from flab2bp.sfy.layout.power import POLE_CLASS, PerMachinePower, PowerError, PowerPlan, PowerRow
 from flab2bp.sfy.layout.power import place as place_power
 from flab2bp.sfy.layout.refusals import GAME_DATA, GAME_LIMITS, refuse
 from flab2bp.sfy.layout.rows import RowPlan, RowPlanner
@@ -148,10 +149,20 @@ class ManifoldRows:
         time_budget_s: float = 15.0,
         absolute_deadline: float | None = None,
         pole_class: str = POLE_CLASS,
+        power_policy: PerMachinePower | None = None,
+        machine_gap_cm: float | None = None,
+        belt_gap_cm: float = 0.0,
         registry: Registry | None = None,
         lab_map: LabMap | None = None,
     ) -> SfyPlacement:
-        """Lay ``spec`` out inside ``designer``, or refuse with a named cause."""
+        """Lay out all rows, then assign power at the final machine positions.
+
+        The two gap options have the same meaning as in build_row. Directly
+        paired lines also reserve enough room for the requested corner poles.
+        """
+        for name, gap in (("machine_gap_cm", machine_gap_cm), ("belt_gap_cm", belt_gap_cm)):
+            if gap is not None and (not math.isfinite(gap) or gap < 0):
+                raise ValueError(f"{name} must be finite and nonnegative")
         deadline = (
             absolute_deadline if absolute_deadline is not None else time.monotonic() + time_budget_s
         )
@@ -160,6 +171,9 @@ class ManifoldRows:
             designer=designer,
             registry=load_registry() if registry is None else registry,
             pole_class=pole_class,
+            power_policy=power_policy,
+            machine_gap_cm=machine_gap_cm,
+            belt_gap_cm=belt_gap_cm,
             lab_map=load_lab_map() if lab_map is None else lab_map,
             budget=WorkBudget(deadline=deadline, limits=WorkLimits(assignments=COLUMN_TRIES)),
         )
@@ -219,6 +233,9 @@ class _Layout:
     lab_map: LabMap
     budget: WorkBudget
     pole_class: str = POLE_CLASS
+    power_policy: PerMachinePower | None = None
+    machine_gap_cm: float | None = None
+    belt_gap_cm: float = 0.0
     ids: Iterator[int] = field(default_factory=lambda: itertools.count(1))
 
     def build(self) -> SfyPlacement:
@@ -252,6 +269,13 @@ class _Layout:
             measures=measures,
             refuse=refusal,
             ids=self.ids,
+            machine_gap_cm=self.machine_gap_cm,
+            belt_gap_cm=self.belt_gap_cm,
+            pair_gap_cm=(
+                self.power_policy.pair_gap_cm(self.registry, self.pole_class)
+                if self.power_policy is not None
+                else 0.0
+            ),
         )
         nets = NetPlanner(
             spec=self.spec,
@@ -315,11 +339,15 @@ class _Layout:
         Power objects take the last ids in the build.
         """
         return place_power(
-            [PowerRow(row.geometry.machines, row.geometry.attachments) for row in row_plan.rows],
+            [
+                PowerRow(row.geometry.machines, row.geometry.attachments, row.geometry.belts)
+                for row in row_plan.rows
+            ],
             self.registry,
             ids=self.ids,
             designer=self.designer,
             pole_class=self.pole_class,
+            power_policy=self.power_policy,
         )
 
     def _description(

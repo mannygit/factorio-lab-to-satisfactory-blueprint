@@ -328,10 +328,16 @@ def emit(
         if obj_id in spans:
             raise EmitError(f"two objects in this placement share the id {obj_id}")
 
-    def place(obj_id: int, class_name: str, pose: Pose) -> tuple[int, int]:
+    def place(
+        obj_id: int, class_name: str, pose: Pose, *, unconfigured: bool = False
+    ) -> tuple[int, int]:
         claim(obj_id)
         start = len(objects)
-        objects.extend(library.instantiate(class_name, FIRST_NAME_ID + obj_id, pose.transform()))
+        objects.extend(
+            library.instantiate(
+                class_name, FIRST_NAME_ID + obj_id, pose.transform(), unconfigured=unconfigured
+            )
+        )
         spans[obj_id] = (start, len(objects))
         return spans[obj_id]
 
@@ -339,11 +345,16 @@ def emit(
         place(slab.id, slab.class_name, slab.pose)
 
     for machine in placement.machines:
-        start, stop = place(machine.id, machine.class_name, machine.pose)
-        recipe_path = registry.recipe_paths.get(machine.recipe_class)
-        if recipe_path is None:
-            raise EmitError(f"the registry has no asset path for the recipe {machine.recipe_class}")
-        objects[start:stop] = apply_recipe(objects[start:stop], recipe_path, registry)
+        start, stop = place(
+            machine.id, machine.class_name, machine.pose, unconfigured=machine.recipe_class == ""
+        )
+        if machine.recipe_class:
+            recipe_path = registry.recipe_paths.get(machine.recipe_class)
+            if recipe_path is None:
+                raise EmitError(
+                    f"the registry has no asset path for the recipe {machine.recipe_class}"
+                )
+            objects[start:stop] = apply_recipe(objects[start:stop], recipe_path, registry)
         actor_header, actor_data = objects[start]
         objects[start] = (actor_header, _set_potential(actor_data, machine, registry))
 
@@ -474,13 +485,16 @@ def decode(bp: Blueprint, registry: Registry) -> SfyPlacement:
         pose = _pose(header)
         recipe = find(data.properties, CURRENT_RECIPE)
         native = _native_class(registry, header.class_name)
-        if isinstance(recipe, Object) and not recipe.ref.is_null:
+        recipe_name = (
+            recipe.ref.name if isinstance(recipe, Object) and not recipe.ref.is_null else ""
+        )
+        if recipe_name or native == "FGBuildableManufacturer":
             machines.append(
                 MachineObj(
                     obj_id,
                     header.class_name,
                     pose,
-                    recipe.ref.name,
+                    recipe_name,
                     _clock(data),
                     _somersloops(registry, header, data),
                 )

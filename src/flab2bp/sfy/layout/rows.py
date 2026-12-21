@@ -147,6 +147,10 @@ class RowPlanner:
     #: ends on is the one the rest of the build carries on from.
     ids: Iterator[int] = field(default_factory=lambda: itertools.count(1))
 
+    machine_gap_cm: float | None = None
+    belt_gap_cm: float = 0.0
+    pair_gap_cm: float = 0.0
+
     def _plan_rows(
         self, plan_columns: Callable[[RowPlan], CorridorPlan]
     ) -> tuple[RowPlan, CorridorPlan]:
@@ -231,7 +235,10 @@ class RowPlanner:
         out: list[int] = []
         for unit, before in zip(units, splits, strict=True):
             machines = [_machine(self.registry, group.machine_class) for group in unit.groups]
-            pitch = max(machine_pitch_cm(machine, self.registry.limits) for machine in machines)
+            pitch = max(
+                machine_pitch_cm(machine, self.registry.limits, machine_gap_cm=self.machine_gap_cm)
+                for machine in machines
+            )
             wide = max(box[2] - box[0] for box in map(hard_footprint_cm, machines))
             per_row = int(math.floor((usable - wide) / pitch + _EPS)) + 1
             if per_row < 1:
@@ -282,6 +289,8 @@ class RowPlanner:
                     flip=bool(parent % 2),
                     next_id=self.ids,
                     lab_map=self.lab_map,
+                    machine_gap_cm=self.machine_gap_cm,
+                    belt_gap_cm=max(self.belt_gap_cm, self.pair_gap_cm),
                 )
                 if share.pair is not None
                 else build_row(
@@ -292,6 +301,8 @@ class RowPlanner:
                     flip=bool(parent % 2),
                     next_id=self.ids,
                     lab_map=self.lab_map,
+                    machine_gap_cm=self.machine_gap_cm,
+                    belt_gap_cm=self.belt_gap_cm,
                 )
             )
         width = max(row.width_cm for row in built)
@@ -576,6 +587,7 @@ def _translate(row: RowGeometry, dx: float, dy: float) -> RowGeometry:
         row,
         machines=tuple(replace(machine, pose=pose(machine.pose)) for machine in row.machines),
         attachments=tuple(replace(obj, pose=pose(obj.pose)) for obj in row.attachments),
+        poles=tuple(replace(obj, pose=pose(obj.pose)) for obj in row.poles),
         belts=tuple(
             replace(
                 belt,

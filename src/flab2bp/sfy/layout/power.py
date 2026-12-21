@@ -49,14 +49,16 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from flab2bp.sfy.geometry import box_bounds as geometry_box_bounds
-from flab2bp.sfy.geometry import world_port
-from flab2bp.sfy.layout.manifold import grid_ceil
+from flab2bp.sfy.geometry import quat_rotate, world_port
+from flab2bp.sfy.layout.manifold import grid_ceil, grid_floor, hard_footprint_cm
 from flab2bp.sfy.layout.model import (
     AttachmentObj,
+    BeltRun,
     Link,
     MachineObj,
     PoleObj,
@@ -64,6 +66,7 @@ from flab2bp.sfy.layout.model import (
     Vector,
     WireObj,
 )
+from flab2bp.sfy.layout.validate import _belt_chain, attachment_boxes
 from flab2bp.sfy.registry import ClearanceBox, Port, Registry
 from flab2bp.sfy.spec import Designer
 
@@ -71,6 +74,7 @@ __all__ = [
     "CHAIN_LINKS_PER_POLE",
     "POLE_CLASS",
     "WIRE_CLASS",
+    "PerMachinePower",
     "Pole",
     "PowerError",
     "PowerPlan",
@@ -141,15 +145,63 @@ class PowerError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class PowerRow:
-    """One row as this stage needs it: its machines and its chain attachments.
-
-    The attachments are what the pole line is placed around -- a row's merger
-    chain stands between the machine line and the corridor -- and they are read
-    for their clearance boxes alone.
-    """
+    """Machines to wire and the row obstacles their poles must clear."""
 
     machines: tuple[MachineObj, ...]
     attachments: tuple[AttachmentObj, ...] = ()
+    belts: tuple[BeltRun, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PerMachinePower:
+    """One pole for each machine. Connect each pair and chain the poles by default.
+
+    Look from the input toward the output. Rear means the input face, left
+    means the viewer's left. A callback receives the placed machine and its
+    world-space power socket in cm, and returns the pole's floor pose.
+    """
+
+    position: (
+        Literal["rear-left", "rear-right", "front-left", "front-right"]
+        | Callable[[MachineObj, Vector], Pose]
+    ) = "rear-left"
+    connect: bool = True
+
+    def __post_init__(self) -> None:
+        if not callable(self.position) and self.position not in (
+            "rear-left",
+            "rear-right",
+            "front-left",
+            "front-right",
+        ):
+            raise ValueError(f"unknown pole position: {self.position!r}")
+        if not isinstance(self.connect, bool):
+            raise ValueError("connect must be a boolean")
+
+    def pair_gap_cm(self, registry: Registry, pole_class: str) -> float:
+        """Space for a corner pole between directly coupled production lines.
+
+        A callback supplies arbitrary positions, so its author chooses the gap.
+        """
+        if callable(self.position):
+            return 0.0
+        radius = _base_radius(registry, pole_class)
+        return grid_ceil(radius, pole_grid_cm(registry, pole_class)) + radius
+
+    def pose_for(
+        self, machine: MachineObj, socket: Vector, registry: Registry, *, radius: float, grid: float
+    ) -> Pose:
+        """Stay inside this machine's lane and just beyond its input or output face."""
+        if callable(self.position):
+            return self.position(machine, socket)
+        # Local +X is left when facing into a manufacturer's -Y input.
+        x0, y0, x1, y1 = hard_footprint_cm(registry.buildables[machine.class_name])
+        face, side = self.position.split("-")
+        x = grid_floor(x1 - radius, grid) if side == "left" else grid_ceil(x0 + radius, grid)
+        y = grid_floor(y0 - radius, grid) if face == "rear" else grid_ceil(y1 + radius, grid)
+        origin = machine.pose
+        dx, dy, _ = quat_rotate(origin.transform().rotation, (x, y, 0.0))
+        return Pose(origin.x + dx, origin.y + dy, origin.z, 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,7 +476,12 @@ def _grid_round(value: float, grid: float) -> float:
 
 
 def _stand(
-    row: PowerRow, count: int, registry: Registry, grid: float, designer: Designer, pole_class: str = POLE_CLASS
+    row: PowerRow,
+    count: int,
+    registry: Registry,
+    grid: float,
+    designer: Designer,
+    pole_class: str = POLE_CLASS,
 ) -> tuple[list[Pose], str]:
     """``count`` pole poses along this row, and which band they stand in."""
     pole = registry.buildables[pole_class]
@@ -513,6 +570,71 @@ def _plan_wires(
     return chosen, None
 
 
+def _base_radius(registry: Registry, pole_class: str) -> float:
+    """Conservative half-width of a freestanding pole on either horizontal axis."""
+    pole = registry.buildables.get(pole_class)
+    if pole is None or not pole.clearance:
+        raise PowerError("data", f"{pole_class} has no clearance box in the registry")
+    origin = Pose(0, 0, 0, 0)
+    return max(
+        abs(bound[i]) for box in pole.clearance for bound in box_bounds(box, origin) for i in (0, 1)
+    )
+
+
+def _dedicated_poles(
+    rows: Sequence[PowerRow],
+    registry: Registry,
+    designer: Designer,
+    policy: PerMachinePower,
+    pole_class: str,
+    grid: float,
+    limit: float,
+) -> list[Pole]:
+    """Check each requested pose before committing any object ids."""
+    port = power_port(registry, pole_class)
+    boxes = registry.buildables[pole_class].clearance
+    radius = _base_radius(registry, pole_class)
+    occupied = [
+        bounds
+        for row in rows
+        for m in row.machines
+        for bounds in _boxes(registry, m.class_name, m.pose, soft=False)
+    ]
+    bodies = [
+        body for row in rows for obj in row.attachments for body in attachment_boxes(obj, registry)
+    ]
+    bodies.extend(box for row in rows for belt in row.belts for box in _belt_chain(belt))
+    poles: list[Pole] = []
+    for index, row in enumerate(rows):
+        for m in row.machines:
+            socket = _port_at(m.pose, power_port(registry, m.class_name))
+            pose = policy.pose_for(m, socket, registry, radius=radius, grid=grid)
+            where = _port_at(pose, port)
+            if policy.connect and math.dist(socket, where) > limit:
+                raise PowerError("wire", f"machine {m.id} cannot reach its assigned pole")
+            for box in boxes:
+                low, high = box_bounds(box, pose)
+                if (
+                    min(low[:2]) < -designer.half_cm
+                    or max(high[:2]) > designer.half_cm
+                    or low[2] < 0
+                    or high[2] > designer.height_cm
+                ):
+                    raise PowerError("room", f"pole for machine {m.id} leaves the designer")
+                if any(_laps((low, high), other) for other in occupied) or any(
+                    all(
+                        low[k] < b.centre[k] + b.reach[k] - _EPS
+                        and high[k] > b.centre[k] - b.reach[k] + _EPS
+                        for k in range(3)
+                    )
+                    for b in bodies
+                ):
+                    raise PowerError("room", f"pole for machine {m.id} overlaps the layout")
+            occupied.extend(box_bounds(box, pose) for box in boxes)
+            poles.append(Pole(index, pose, where))
+    return poles
+
+
 def place(
     rows: Sequence[PowerRow],
     registry: Registry,
@@ -521,10 +643,12 @@ def place(
     designer: Designer,
     pole_class: str = POLE_CLASS,
     wire_class: str = WIRE_CLASS,
+    power_policy: PerMachinePower | None = None,
 ) -> PowerPlan:
     """Stand a pole line along every row and wire the build onto it.
 
-    One pole per ``ceil(machines / machine_budget)`` to start with, and one more
+    A per-machine policy pins the pairing instead of using nearest-pole assignment.
+    Otherwise, one pole per ``ceil(machines / machine_budget)`` to start with, and one more
     whenever a machine's nearest free pole is past ``wire_max_cm``.  The poles
     are chained along each row and row to row, so the whole build is one circuit
     -- which is what ``power.wires`` walks.
@@ -537,25 +661,37 @@ def place(
     limit = wire_limit_cm(registry, wire_class)
     budget = machine_budget(registry, pole_class)
     pole_port = power_port(registry, pole_class)
-    counts = [max(1, -(-len(row.machines) // budget)) for row in rows]
-    while True:
-        poles: list[Pole] = []
-        wheres: list[str] = []
-        for index, row in enumerate(rows):
-            poses, where = _stand(row, counts[index], registry, grid, designer, pole_class)
-            wheres.append(where)
-            poles += [Pole(index, pose, _port_at(pose, pole_port)) for pose in poses]
-        chosen, short = _plan_wires(rows, poles, registry, limit=limit, capacity=budget)
-        if short is None:
-            break
-        counts[short] += 1
-        if counts[short] > len(rows[short].machines):
-            raise PowerError(
-                "wire",
-                f"row {short} cannot be reached by a {wire_class}: even one pole per machine "
-                f"leaves a machine further than {limit:.0f} cm from its pole",
-            )
+    if power_policy is not None:
+        poles = _dedicated_poles(rows, registry, designer, power_policy, pole_class, grid, limit)
+        chosen = list(enumerate(machine for row in rows for machine in row.machines))
+        lines: tuple[str, ...] = (f"one {pole_class} per machine",)
+    else:
+        counts = [max(1, -(-len(row.machines) // budget)) for row in rows]
+        while True:
+            poles = []
+            wheres: list[str] = []
+            for index, row in enumerate(rows):
+                poses, where = _stand(row, counts[index], registry, grid, designer, pole_class)
+                wheres.append(where)
+                poles += [Pole(index, pose, _port_at(pose, pole_port)) for pose in poses]
+            chosen, short = _plan_wires(rows, poles, registry, limit=limit, capacity=budget)
+            if short is None:
+                break
+            counts[short] += 1
+            if counts[short] > len(rows[short].machines):
+                raise PowerError(
+                    "wire",
+                    f"row {short} cannot be reached by a {wire_class}: even one pole per machine "
+                    f"leaves a machine further than {limit:.0f} cm from its pole",
+                )
+        lines = tuple(
+            f"row {index}: {counts[index]} x {pole_class} at y="
+            f"{next(p.pose.y for p in poles if p.row == index):.0f}, {where}"
+            for index, where in enumerate(wheres)
+        )
     placed = [PoleObj(next(ids), pole_class, pole.pose) for pole in poles]
+    if power_policy is not None and not power_policy.connect:
+        return PowerPlan(tuple(placed), (), lines)
     wires = _chain(poles, placed, ids=ids, wire_class=wire_class, limit=limit, port=pole_port)
     classes = {pole.id: pole.class_name for pole in placed}
     for pick, machine in chosen:
@@ -571,11 +707,6 @@ def place(
             )
         )
     hold_to_the_link_count(wires, registry, classes)
-    lines = tuple(
-        f"row {index}: {counts[index]} x {pole_class} at y="
-        f"{next(p.pose.y for p in poles if p.row == index):.0f}, {where}"
-        for index, where in enumerate(wheres)
-    )
     return PowerPlan(tuple(placed), tuple(wires), lines)
 
 

@@ -289,6 +289,52 @@ sequence-pair per-island exact-layout search's non-convergence. Full measurement
 refusal text, and the ranked residual blockers are in
 `docs/superpowers/evidence/2026-09-07-lane-fanout/gate/verdict.md`.
 
+## Satisfactory Constructor rows in Python
+
+Use [build_row](src/flab2bp/sfy/layout/manifold.py) to keep machines side by
+side. [build_section](src/flab2bp/sfy/sections/construction.py) can put two
+rows opposite each other around a shared input. For two Iron Rod Constructors,
+this takes about 34.2 m from front to back. A Mk.1 designer has 32 m of depth,
+so the section planner uses a single row there. It uses opposing rows in the
+40 m Mk.2 and 48 m Mk.3 designers.
+
+The [Constructor Duo example](examples/constructor_duo.py) builds two touching
+Constructors, one splitter and one merger per machine, and a connected pair
+of Mk.1 poles. Run this from the checkout with the fixture library available.
+
+```python
+from examples.constructor_duo import blueprint_pair, constructor_duo
+from flab2bp.sfy.layout.power import PerMachinePower
+
+layout = constructor_duo(
+    belt_gap_cm=90,
+    power_policy=PerMachinePower(position="rear-left", connect=True),
+)
+sbp, sbpcfg = blueprint_pair(layout)
+```
+
+From the splitter side, the feed enters on the right and the output leaves
+on the left. The example leaves recipes blank and uses the existing floor.
+`UnconfiguredRow` supports a manufacturer with one solid input and one solid
+output. It uses the slowest belt tier supplied. The writer requires a genuine
+blank template so it cannot inherit another machine's recipe or filters.
+
+Both `build_row` and `ManifoldRows().lay_out` accept these options.
+
+- `machine_gap_cm=0` lets adjacent hard footprints touch.
+- `belt_gap_cm` is the minimum gap between the machine's hard footprint and
+  the splitter and merger bodies. The belts run farther into recessed ports.
+- `PerMachinePower` places one pole per machine. Rear is the input face.
+  Left and right are as seen looking from the input toward the output.
+  Choose `rear-left`, `rear-right`, `front-left`, or `front-right`. A callable
+  can instead take `(machine, socket_xyz_cm)` and return a pole `Pose` in
+  the same frame. `connect=True` wires each machine to its assigned pole and
+  links the poles. `connect=False` places the poles without any wires.
+
+Omitting power options keeps a standalone row unpowered and preserves the
+shared-pole strategy for whole builds. Use `row.placement(designer)` to keep
+the power and belt connections when moving or exporting a standalone row.
+
 ## Satisfactory production sections
 
 `flab2bp.sfy` reads and writes Satisfactory blueprint pairs (`.sbp`/`.sbpcfg`)
